@@ -27,6 +27,8 @@ public sealed class FailedLoadCleanupTests(ITestOutputHelper output)
             .ReturnsAsync((string?)null);
         fake.Setup(x => x.AddListenerAsync("first.json", "DEFAULT_GROUP", It.IsAny<IConfigChangeListener>(), It.IsAny<CancellationToken>()))
             .Callback(() => subscriptions++).Returns(Task.CompletedTask);
+        fake.Setup(x => x.AddListenerAsync("missing.json", "DEFAULT_GROUP", It.IsAny<IConfigChangeListener>(), It.IsAny<CancellationToken>()))
+            .Callback(() => subscriptions++).Returns(Task.CompletedTask);
         fake.Setup(x => x.RemoveListener(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IConfigChangeListener>()))
             .Callback(() => removals++);
         fake.Setup(x => x.DisposeAsync()).Callback(() => disposals++).Returns(ValueTask.CompletedTask);
@@ -36,8 +38,9 @@ public sealed class FailedLoadCleanupTests(ITestOutputHelper output)
             var builder = new ConfigurationBuilder().Add(new ExistingProviderSource(provider));
             var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
             Assert.Contains("missing.json", error.Message);
-            Assert.Equal(1, subscriptions);
+            Assert.Equal(2, subscriptions);
             output.WriteLine($"After failed Build: subscriptions={subscriptions}, removals={removals}, clientDisposals={disposals}");
+            Assert.Equal(2, removals);
             Assert.Equal(1, disposals);
         }
         finally

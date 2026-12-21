@@ -13,7 +13,7 @@ namespace RedNb.Nacos.Grpc.Config;
 /// Nacos config service implementation using gRPC.
 /// Provides configuration management with server push support.
 /// </summary>
-public class NacosGrpcConfigService : IConfigService
+public class NacosGrpcConfigService : IConfigService, IConfigServiceDiagnostics
 {
     private readonly NacosClientOptions _options;
     private readonly NacosGrpcClient _grpcClient;
@@ -37,8 +37,11 @@ public class NacosGrpcConfigService : IConfigService
     private readonly SemaphoreSlim _listenLock = new(1, 1);
 
     private bool _disposed;
-    private bool _isHealthy;
-    private bool _initialized;
+    private volatile bool _isHealthy;
+    private volatile bool _initialized;
+    private long _lastSuccessfulConfigFetchUnixMilliseconds;
+    private long _lastSuccessfulConfigListenUnixMilliseconds;
+    private long _lastConfigSnapshotUsedUnixMilliseconds;
     private readonly SemaphoreSlim _initializationLock = new(1, 1);
     private string? _fuzzyConnectionId;
 
@@ -46,6 +49,16 @@ public class NacosGrpcConfigService : IConfigService
     /// Interval for checking config changes (milliseconds).
     /// </summary>
     private const int ListenCheckIntervalMs = 30000;
+    private const int DisconnectedRetryIntervalMs = 3000;
+
+    /// <inheritdoc />
+    public DateTimeOffset? LastSuccessfulConfigFetchUtc => ReadTimestamp(Volatile.Read(ref _lastSuccessfulConfigFetchUnixMilliseconds));
+
+    /// <inheritdoc />
+    public DateTimeOffset? LastSuccessfulConfigListenUtc => ReadTimestamp(Volatile.Read(ref _lastSuccessfulConfigListenUnixMilliseconds));
+
+    /// <inheritdoc />
+    public DateTimeOffset? LastConfigSnapshotUsedUtc => ReadTimestamp(Volatile.Read(ref _lastConfigSnapshotUsedUnixMilliseconds));
 
     public NacosGrpcConfigService(NacosClientOptions options, ILogger<NacosGrpcConfigService>? logger = null)
         : this(options, new NacosGrpcClient(options, logger), logger)
@@ -83,13 +96,15 @@ public class NacosGrpcConfigService : IConfigService
         {
             if (_initialized) return;
 
+            // Keep a retry supervisor alive even when the first connection attempt fails.
+            // Otherwise a process started while Nacos is unavailable has no background
+            // path to recover its configuration subscriptions.
+            _listenTask ??= Task.Run(() => ListenConfigLoopAsync(_cts.Token));
+
             await _grpcClient.ConnectAsync(cancellationToken);
             _fuzzyConnectionId = _grpcClient.ConnectionId;
             _isHealthy = true;
             _initialized = true;
-
-            // Start background listen task
-            _listenTask = ListenConfigLoopAsync(_cts.Token);
 
             _logger?.LogInformation("NacosGrpcConfigService initialized");
 
@@ -102,19 +117,25 @@ public class NacosGrpcConfigService : IConfigService
     public async Task<string?> GetConfigAsync(string dataId, string group, long timeoutMs,
         CancellationToken cancellationToken = default)
     {
+        var callerCancellationToken = cancellationToken;
         using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs > 0 ? timeoutMs : _options.DefaultTimeout));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         cancellationToken = linked.Token;
-        await EnsureInitializedAsync(cancellationToken);
-
         group = GetGroupOrDefault(group);
         var tenant = GetTenant();
 
         try
         {
+            // Initialization belongs inside the failover boundary. If the first
+            // connection cannot be established, still try the last-known-good snapshot.
+            await EnsureInitializedAsync(cancellationToken);
+
             // Query from server
             var response = await _transportClient.QueryConfigAsync(dataId, group, tenant,
                 cancellationToken: cancellationToken);
+
+            if (response?.IsSuccess == true)
+                WriteTimestamp(ref _lastSuccessfulConfigFetchUnixMilliseconds);
 
             if (response?.IsSuccess == true && response.Content != null)
             {
@@ -148,7 +169,10 @@ public class NacosGrpcConfigService : IConfigService
             throw new NacosException(response?.ErrorCode ?? NacosException.ServerError,
                 response?.Message ?? "Empty config response");
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (callerCancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (NacosException ex) when (ex.ErrorCode is 401 or 403) { throw; }
         catch (Exception ex)
         {
@@ -156,12 +180,19 @@ public class NacosGrpcConfigService : IConfigService
             _isHealthy = false;
 
             // Try local cache as failover
-            var cachedContent = _localCache.GetSnapshot(dataId, group);
+            var cachedContent = _localCache.GetSnapshot(dataId, group, _options.ConfigSnapshotMaxAge, out var snapshotUtc);
             if (cachedContent != null)
             {
-                _logger?.LogInformation("Using local cache for {DataId}@{Group}", dataId, group);
+                if (snapshotUtc is { } cachedAt)
+                    Interlocked.Exchange(ref _lastConfigSnapshotUsedUnixMilliseconds, cachedAt.ToUnixTimeMilliseconds());
+                _logger?.LogInformation("Using local cache for {DataId}@{Group}; snapshot age is {SnapshotAge}",
+                    dataId, group, snapshotUtc is { } writtenAt ? DateTimeOffset.UtcNow - writtenAt : null);
                 return cachedContent;
             }
+
+            if (snapshotUtc is { } expiredAt)
+                _logger?.LogWarning("Ignoring expired local cache for {DataId}@{Group}; snapshot age is {SnapshotAge}",
+                    dataId, group, DateTimeOffset.UtcNow - expiredAt);
 
             throw;
         }
@@ -178,8 +209,6 @@ public class NacosGrpcConfigService : IConfigService
     public async Task AddListenerAsync(string dataId, string group, IConfigChangeListener listener,
         CancellationToken cancellationToken = default)
     {
-        await EnsureInitializedAsync(cancellationToken);
-
         group = GetGroupOrDefault(group);
         var tenant = GetTenant();
         var cacheKey = GetCacheKey(dataId, group, tenant);
@@ -187,6 +216,10 @@ public class NacosGrpcConfigService : IConfigService
         // Get or create cache data
         var cacheData = _configCache.GetOrAdd(cacheKey, _ => new ConfigCacheData(dataId, group, tenant));
         cacheData.AddListener(listener);
+
+        // Keep the desired listener locally before attempting a network connection.
+        // The background listen loop can reconcile it after Nacos becomes available.
+        await EnsureInitializedAsync(cancellationToken);
 
         // Try to get current content and MD5
         if (string.IsNullOrEmpty(cacheData.Md5))
@@ -469,9 +502,12 @@ public class NacosGrpcConfigService : IConfigService
         {
             try
             {
-                await Task.Delay(ListenCheckIntervalMs, cancellationToken);
+                var interval = _grpcClient.IsConnected ? ListenCheckIntervalMs : DisconnectedRetryIntervalMs;
+                await Task.Delay(interval, cancellationToken);
 
                 await _grpcClient.ConnectAsync(cancellationToken);
+                _initialized = true;
+                _isHealthy = true;
                 if (_fuzzyConnectionId != _grpcClient.ConnectionId)
                 {
                     foreach (var entry in _fuzzyWatchers.Values)
@@ -492,6 +528,7 @@ public class NacosGrpcConfigService : IConfigService
             }
             catch (Exception ex)
             {
+                _isHealthy = false;
                 _logger?.LogWarning(ex, "Error in config listen loop");
             }
         }
@@ -519,6 +556,11 @@ public class NacosGrpcConfigService : IConfigService
             if (response?.IsSuccess != true)
                 throw new NacosException(response?.ErrorCode ?? NacosException.ServerError,
                     response?.Message ?? "Empty config listen response");
+            if (listen)
+            {
+                _isHealthy = true;
+                WriteTimestamp(ref _lastSuccessfulConfigListenUnixMilliseconds);
+            }
             if (listen && response.ChangedConfigs != null)
             {
                 foreach (var changed in response.ChangedConfigs)
@@ -607,6 +649,9 @@ public class NacosGrpcConfigService : IConfigService
         {
             var response = await _transportClient.QueryConfigAsync(
                 cacheData.DataId, cacheData.Group, cacheData.Tenant, cancellationToken: CancellationToken.None);
+
+            if (response?.IsSuccess == true)
+                WriteTimestamp(ref _lastSuccessfulConfigFetchUnixMilliseconds);
 
             if (response?.ErrorCode is 300 or 404)
             {
@@ -806,6 +851,16 @@ public class NacosGrpcConfigService : IConfigService
     private string? GetTenant()
     {
         return string.IsNullOrWhiteSpace(_options.Namespace) ? null : _options.Namespace;
+    }
+
+    private static DateTimeOffset? ReadTimestamp(long unixMilliseconds)
+    {
+        return unixMilliseconds == 0 ? null : DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds);
+    }
+
+    private static void WriteTimestamp(ref long timestamp)
+    {
+        Interlocked.Exchange(ref timestamp, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
     private static string GetCacheKey(string dataId, string group, string? tenant)

@@ -48,6 +48,14 @@ internal sealed class FakeNacosGrpcClient : NacosGrpcClient
     /// </summary>
     public object? Response { get; set; }
 
+    /// <summary>
+    /// Optional failure returned by connection attempts, allowing tests to exercise
+    /// initial outages and recovery without a real Nacos server.
+    /// </summary>
+    public Exception? ConnectException { get; set; }
+
+    public int ConnectAttempts { get; private set; }
+
     public FakeNacosGrpcClient(NacosClientOptions options)
         : base(options)
     {
@@ -60,7 +68,8 @@ internal sealed class FakeNacosGrpcClient : NacosGrpcClient
     /// </summary>
     public override Task ConnectAsync(CancellationToken cancellationToken = default)
     {
-        return Task.CompletedTask;
+        ConnectAttempts++;
+        return ConnectException == null ? Task.CompletedTask : Task.FromException(ConnectException);
     }
 
     public override Task<TResponse?> RequestAsync<TResponse>(string type, object request,

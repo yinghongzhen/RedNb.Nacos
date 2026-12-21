@@ -76,6 +76,7 @@ var content = await config.GetConfigAsync("app-config", "DEFAULT_GROUP", 5000);
 ```
 
 只需配置或服务发现时，可使用 `AddNacosConfig` / `AddNacosNaming`。AI 通过 `AddNacosAi` 单独启用，命名空间管理通过 `AddNacosAdministration` 单独启用。各模块延迟创建，不会因为注册基础服务就连接 AI 或锁模块。
+ASP.NET Core 的配置 Provider 在 Nacos 不可用时会尝试使用最后一次成功获取的本地快照，并保留配置监听意图供连接恢复后重新订阅。可用 `Options.ConfigSnapshotMaxAge` 限制快照最大年龄；不设置时保持兼容旧行为（不自动过期）。通过 `IConfiguration` 的 `GetNacosConfigurationStatuses()` 可读取连接状态、最近成功拉取/监听时间、最近使用的快照时间及最近错误类型；状态不包含配置正文或异常消息。
 
 多个 Nacos 环境使用 `services.AddNacos("environment-name", configure)`，再通过 `GetRequiredKeyedService<IConfigService>("environment-name")` 获取。不同名称的客户端和缓存相互隔离。
 

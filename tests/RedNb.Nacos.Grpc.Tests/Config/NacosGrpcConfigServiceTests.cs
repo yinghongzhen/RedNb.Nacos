@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Reflection;
 using RedNb.Nacos;
 using RedNb.Nacos.Config;
 using RedNb.Nacos.Config.FuzzyWatch;
@@ -23,6 +24,175 @@ namespace RedNb.Nacos.Grpc.Tests.Config;
 /// </summary>
 public class NacosGrpcConfigServiceTests
 {
+    [Fact]
+    public async Task GetConfigAsync_UsesSnapshotWhenInitialConnectionFails()
+    {
+        var options = new NacosClientOptions
+        {
+            ServerAddresses = "127.0.0.1:1",
+            Namespace = "cold-start-" + Guid.NewGuid().ToString("N")
+        };
+        var snapshotStore = new ConfigSnapshotStore(options);
+        const string dataId = "cold-start-config";
+        const string group = "DEFAULT_GROUP";
+        snapshotStore.RemoveSnapshot(dataId, group);
+
+        try
+        {
+            var onlineClient = new FakeNacosGrpcClient(options)
+            {
+                Response = new ConfigQueryResponse
+                {
+                    Success = true,
+                    Content = "last-known-good",
+                    Md5 = "last-known-good-md5"
+                }
+            };
+            await using (var onlineService = new NacosGrpcConfigService(options, onlineClient))
+            {
+                Assert.Equal("last-known-good", await onlineService.GetConfigAsync(dataId, group, 1000));
+                Assert.NotNull(onlineService.LastSuccessfulConfigFetchUtc);
+            }
+
+            var offlineClient = new FakeNacosGrpcClient(options)
+            {
+                ConnectException = new IOException("simulated initial outage")
+            };
+            await using var offlineService = new NacosGrpcConfigService(options, offlineClient);
+
+            Assert.Equal("last-known-good", await offlineService.GetConfigAsync(dataId, group, 1000));
+            Assert.Null(offlineService.LastSuccessfulConfigFetchUtc);
+            Assert.True(offlineClient.ConnectAttempts > 0);
+        }
+        finally
+        {
+            snapshotStore.RemoveSnapshot(dataId, group);
+        }
+    }
+
+    [Fact]
+    public async Task GetConfigAsync_UsesSnapshotWhenConnectionAttemptTimesOut()
+    {
+        var options = new NacosClientOptions
+        {
+            ServerAddresses = "127.0.0.1:1",
+            Namespace = "timeout-start-" + Guid.NewGuid().ToString("N")
+        };
+        var snapshotStore = new ConfigSnapshotStore(options);
+        const string dataId = "timeout-start-config";
+        const string group = "DEFAULT_GROUP";
+        snapshotStore.RemoveSnapshot(dataId, group);
+
+        try
+        {
+            snapshotStore.SaveSnapshot(dataId, group, "last-known-good");
+            var offlineClient = new FakeNacosGrpcClient(options)
+            {
+                ConnectException = new TaskCanceledException("simulated connection timeout")
+            };
+            await using var offlineService = new NacosGrpcConfigService(options, offlineClient);
+
+            Assert.Equal("last-known-good", await offlineService.GetConfigAsync(dataId, group, 1000));
+            Assert.NotNull(offlineService.LastConfigSnapshotUsedUtc);
+        }
+        finally
+        {
+            snapshotStore.RemoveSnapshot(dataId, group);
+        }
+    }
+
+    [Fact]
+    public async Task GetConfigAsync_RejectsSnapshotOlderThanConfiguredMaximumAge()
+    {
+        var options = new NacosClientOptions
+        {
+            ServerAddresses = "127.0.0.1:1",
+            Namespace = "expired-start-" + Guid.NewGuid().ToString("N"),
+            ConfigSnapshotMaxAge = TimeSpan.FromMinutes(1)
+        };
+        var snapshotStore = new ConfigSnapshotStore(options);
+        const string dataId = "expired-start-config";
+        const string group = "DEFAULT_GROUP";
+        snapshotStore.RemoveSnapshot(dataId, group);
+
+        try
+        {
+            snapshotStore.SaveSnapshot(dataId, group, "expired-value");
+            var cacheDirectory = (string)typeof(ConfigSnapshotStore)
+                .GetField("_cacheDir", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(snapshotStore)!;
+            var snapshotPath = Path.Combine(cacheDirectory, $"{group}@@{dataId}");
+            File.SetLastWriteTimeUtc(snapshotPath, DateTime.UtcNow.AddMinutes(-5));
+            var offlineClient = new FakeNacosGrpcClient(options)
+            {
+                ConnectException = new IOException("simulated outage")
+            };
+            await using var offlineService = new NacosGrpcConfigService(options, offlineClient);
+
+            await Assert.ThrowsAsync<IOException>(() => offlineService.GetConfigAsync(dataId, group, 1000));
+            Assert.Null(offlineService.LastConfigSnapshotUsedUtc);
+        }
+        finally
+        {
+            snapshotStore.RemoveSnapshot(dataId, group);
+        }
+    }
+
+    [Fact]
+    public async Task GetConfigAsync_DoesNotUseSnapshotWhenCallerCancels()
+    {
+        var options = new NacosClientOptions
+        {
+            ServerAddresses = "127.0.0.1:1",
+            Namespace = "cancelled-start-" + Guid.NewGuid().ToString("N")
+        };
+        var snapshotStore = new ConfigSnapshotStore(options);
+        const string dataId = "cancelled-start-config";
+        const string group = "DEFAULT_GROUP";
+        snapshotStore.RemoveSnapshot(dataId, group);
+
+        try
+        {
+            snapshotStore.SaveSnapshot(dataId, group, "last-known-good");
+            var offlineClient = new FakeNacosGrpcClient(options);
+            await using var offlineService = new NacosGrpcConfigService(options, offlineClient);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                offlineService.GetConfigAsync(dataId, group, 1000, cancellation.Token));
+            Assert.Null(offlineService.LastConfigSnapshotUsedUtc);
+        }
+        finally
+        {
+            snapshotStore.RemoveSnapshot(dataId, group);
+        }
+    }
+
+    [Fact]
+    public async Task AddListenerAsync_RetainsDesiredListenerAcrossInitialConnectionFailure()
+    {
+        var options = new NacosClientOptions { ServerAddresses = "127.0.0.1:1" };
+        var fake = new FakeNacosGrpcClient(options)
+        {
+            ConnectException = new IOException("simulated initial outage")
+        };
+        await using var service = new NacosGrpcConfigService(options, fake);
+        var listener = new TestConfigChangeListener();
+
+        await Assert.ThrowsAsync<IOException>(() => service.AddListenerAsync("later", "G", listener));
+
+        fake.ConnectException = null;
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (!fake.StreamCalls.Any(call => call.request is ConfigBatchListenRequest request && request.Listen)
+               && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.Contains(fake.StreamCalls, call => call.request is ConfigBatchListenRequest request && request.Listen);
+    }
+
     [Fact]
     public async Task GetConfigAsync_CallsTransportClientQueryConfigAsync()
     {
