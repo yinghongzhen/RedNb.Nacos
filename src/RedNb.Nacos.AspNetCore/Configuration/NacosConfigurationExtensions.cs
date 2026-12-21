@@ -24,6 +24,23 @@ public static class NacosConfigurationExtensions
     }
 
     /// <summary>
+    /// Gets diagnostics for all Nacos configuration providers in a built configuration root.
+    /// </summary>
+    /// <param name="configuration">The built configuration.</param>
+    /// <returns>A snapshot for each Nacos configuration provider, or an empty list when the configuration is not a root.</returns>
+    public static IReadOnlyList<NacosConfigurationProviderStatus> GetNacosConfigurationStatuses(this IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        if (configuration is not IConfigurationRoot root)
+            return Array.Empty<NacosConfigurationProviderStatus>();
+
+        return root.Providers
+            .OfType<NacosConfigurationProvider>()
+            .Select(provider => provider.GetStatus())
+            .ToArray();
+    }
+
+    /// <summary>
     /// Adds Nacos as a configuration source with simple connection settings.
     /// </summary>
     /// <param name="builder">The configuration builder.</param>

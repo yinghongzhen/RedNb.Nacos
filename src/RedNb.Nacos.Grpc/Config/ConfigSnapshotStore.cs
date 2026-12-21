@@ -34,8 +34,9 @@ internal class ConfigSnapshotStore
         }
     }
 
-    public string? GetSnapshot(string dataId, string group)
+    public string? GetSnapshot(string dataId, string group, TimeSpan? maxAge, out DateTimeOffset? lastWriteUtc)
     {
+        lastWriteUtc = null;
         try
         {
             var fileName = GetFileName(dataId, group);
@@ -43,6 +44,15 @@ internal class ConfigSnapshotStore
 
             if (File.Exists(filePath))
             {
+                var lastWriteTime = File.GetLastWriteTimeUtc(filePath);
+                var lastWrite = new DateTimeOffset(lastWriteTime, TimeSpan.Zero);
+                if (maxAge is { } age && DateTimeOffset.UtcNow - lastWrite > age)
+                {
+                    lastWriteUtc = lastWrite;
+                    return null;
+                }
+
+                lastWriteUtc = lastWrite;
                 return File.ReadAllText(filePath);
             }
         }

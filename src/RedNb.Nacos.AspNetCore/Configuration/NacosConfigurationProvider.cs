@@ -19,20 +19,51 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
     private bool _disposed;
     private bool _loaded;
     private readonly object _loadLock = new();
+    private readonly object _statusLock = new();
     private readonly Dictionary<(string DataId, string Group), long> _revisions = new();
     private readonly object _dataLock = new();
     private readonly Dictionary<(string DataId, string Group), Dictionary<string, string?>> _sourceData = new();
+    private DateTimeOffset? _lastSuccessfulLoadUtc;
+    private DateTimeOffset? _lastSuccessfulReloadUtc;
+    private DateTimeOffset? _lastErrorUtc;
+    private string? _lastErrorType;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="NacosConfigurationProvider"/> class.
     /// </summary>
     /// <param name="source">The configuration source.</param>
     public NacosConfigurationProvider(NacosConfigurationSource source)
+        : this(source, CreateConfigService(source))
+    {
+    }
+
+    internal NacosConfigurationProvider(NacosConfigurationSource source, IConfigService configService)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
+        _configService = configService ?? throw new ArgumentNullException(nameof(configService));
         _logger = source.LoggerFactory?.CreateLogger<NacosConfigurationProvider>();
         _source.Options.Validate();
-        _configService = new NacosGrpcConfigService(_source.Options, null);
+    }
+
+    /// <summary>
+    /// Gets a snapshot of connection and configuration-provider diagnostics.
+    /// </summary>
+    public NacosConfigurationProviderStatus GetStatus()
+    {
+        lock (_statusLock)
+        {
+            var diagnostics = _configService as IConfigServiceDiagnostics;
+            return new NacosConfigurationProviderStatus(
+                _configService.GetServerStatus(),
+                _loaded,
+                _lastSuccessfulLoadUtc,
+                diagnostics?.LastSuccessfulConfigFetchUtc,
+                diagnostics?.LastSuccessfulConfigListenUtc,
+                diagnostics?.LastConfigSnapshotUsedUtc,
+                _lastSuccessfulReloadUtc,
+                _lastErrorUtc,
+                _lastErrorType);
+        }
     }
 
     /// <inheritdoc />
@@ -42,19 +73,28 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var previousListeners = _listeners.Keys.ToHashSet();
-            try { LoadAsync().GetAwaiter().GetResult(); _loaded = true; }
-            catch
+            try
             {
+                LoadAsync().GetAwaiter().GetResult();
+                _loaded = true;
+                lock (_statusLock)
+                {
+                    _lastSuccessfulLoadUtc = DateTimeOffset.UtcNow;
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordError(ex);
                 if (!_loaded)
                 {
                     try { Dispose(); }
-                    catch (Exception ex) { _logger?.LogWarning(ex, "Failed to dispose configuration client after initialization failure"); }
+                    catch (Exception cleanupException) { _logger?.LogWarning(cleanupException, "Failed to dispose configuration client after initialization failure"); }
                 }
                 else
                     foreach (var key in _listeners.Keys.Except(previousListeners).ToArray())
                     {
                         try { _configService.RemoveListener(key.DataId, key.Group, _listeners[key]); }
-                        catch (Exception ex) { _logger?.LogWarning(ex, "Failed to remove listener after failed reload"); }
+                        catch (Exception cleanupException) { _logger?.LogWarning(cleanupException, "Failed to remove listener after failed reload"); }
                         _listeners.Remove(key);
                     }
                 throw;
@@ -73,6 +113,10 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
             lock (_dataLock) revision = _revisions.GetValueOrDefault(key);
             try
             {
+                // Register the desired listener before fetching. The gRPC service keeps
+                // this intent locally and reconciles it when an offline Nacos server returns.
+                if (_source.ReloadOnChange) await SetupListenerAsync(item).ConfigureAwait(false);
+
                 var config = await _configService.GetConfigAsync(item.DataId, item.Group, _source.Options.DefaultTimeout).ConfigureAwait(false);
                 var itemData = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                 if (string.IsNullOrEmpty(config))
@@ -82,13 +126,12 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
                 }
                 else ParseConfiguration(itemData, config, item.ConfigType);
 
-                // Listen even for an absent optional item so that later creation can be observed.
-                if (_source.ReloadOnChange) await SetupListenerAsync(item).ConfigureAwait(false);
                 pending[key] = (itemData, revision);
             }
             catch (Exception ex) when (item.Optional || _source.Optional)
             {
                 // A fetch/parse error preserves the last good value. A confirmed absence stages an empty source.
+                RecordError(ex);
                 _logger?.LogWarning(ex, "Failed to load optional configuration: DataId={DataId}, Group={Group}", item.DataId, item.Group);
             }
         }
@@ -183,6 +226,7 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
             try { if (newConfig != null) ParseConfiguration(data, newConfig, item.ConfigType); }
             catch (JsonException ex)
             {
+                RecordError(ex);
                 _logger?.LogWarning(ex, "Rejected invalid configuration update: DataId={DataId}, Group={Group}", item.DataId, item.Group);
                 return;
             }
@@ -194,11 +238,24 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
                 RebuildData();
             }
 
+            RecordSuccessfulReload();
             OnReload();
         });
 
         _listeners[key] = listener;
-        await _configService.AddListenerAsync(item.DataId, item.Group, listener).ConfigureAwait(false);
+        try
+        {
+            await _configService.AddListenerAsync(item.DataId, item.Group, listener).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!string.Equals(_configService.GetServerStatus(), "UP", StringComparison.OrdinalIgnoreCase))
+        {
+            // The concrete gRPC service retains the listener locally before attempting
+            // network registration. Keep the provider alive and let its supervisor retry.
+            RecordError(ex);
+            _logger?.LogWarning(ex,
+                "Nacos is unavailable while registering configuration listener; it will be retried: DataId={DataId}, Group={Group}",
+                item.DataId, item.Group);
+        }
     }
 
     /// <inheritdoc />
@@ -249,6 +306,33 @@ public class NacosConfigurationProvider : ConfigurationProvider, IDisposable
                 if (_sourceData.TryGetValue((item.DataId, item.Group), out var values))
                     foreach (var pair in values) merged[pair.Key] = pair.Value;
             Data = merged;
+        }
+    }
+
+    private static IConfigService CreateConfigService(NacosConfigurationSource source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        source.Options.Validate();
+        var logger = source.LoggerFactory?.CreateLogger<NacosGrpcConfigService>();
+        return new NacosGrpcConfigService(source.Options, logger);
+    }
+
+    private void RecordError(Exception exception)
+    {
+        lock (_statusLock)
+        {
+            _lastErrorUtc = DateTimeOffset.UtcNow;
+            _lastErrorType = exception.GetType().Name;
+        }
+    }
+
+    private void RecordSuccessfulReload()
+    {
+        lock (_statusLock)
+        {
+            _lastSuccessfulReloadUtc = DateTimeOffset.UtcNow;
+            _lastErrorUtc = null;
+            _lastErrorType = null;
         }
     }
 }

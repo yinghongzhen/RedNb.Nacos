@@ -77,6 +77,12 @@ public class NacosClientOptions
     public int DefaultTimeout { get; set; } = NacosConstants.DefaultTimeout;
 
     /// <summary>
+    /// Maximum age allowed when serving a cached configuration after Nacos is unavailable.
+    /// A null value preserves the legacy behavior and does not expire cached configuration.
+    /// </summary>
+    public TimeSpan? ConfigSnapshotMaxAge { get; set; }
+
+    /// <summary>
     /// Long poll timeout in milliseconds.
     /// </summary>
     public int LongPollTimeout { get; set; } = NacosConstants.DefaultLongPollTimeout;
@@ -239,6 +245,12 @@ public class NacosClientOptions
     /// </summary>
     public void Validate()
     {
+        if (ConfigSnapshotMaxAge is { } snapshotMaxAge && snapshotMaxAge <= TimeSpan.Zero)
+        {
+            throw new NacosException(NacosException.InvalidParam,
+                "ConfigSnapshotMaxAge must be greater than zero when specified");
+        }
+
         if (string.IsNullOrWhiteSpace(TlsCertPath) != string.IsNullOrWhiteSpace(TlsKeyPath))
             throw new NacosException(NacosException.InvalidParam, "TlsCertPath and TlsKeyPath must be supplied together as PEM files.");
         var hasCore = !string.IsNullOrWhiteSpace(ServerAddresses);
